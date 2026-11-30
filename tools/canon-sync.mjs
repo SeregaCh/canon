@@ -7,7 +7,7 @@
 //   node /srv/canon/tools/canon-sync.mjs --canon /srv/canon --repo . --expect <хеш> [--files METHOD.md,GRANDROADMAP.md] [--dry-run]
 //
 // Гарантии: только Node без зависимостей; клон canon — ТОЛЬКО ЧТЕНИЕ (каждый git в нём идёт с
-// `-c safe.directory=<клон>` и `--no-optional-locks`; клон принадлежит другому пользователю); все файлы
+// `-c safe.directory=<клон>`, `-c core.fsmonitor=`, `-c core.hooksPath=/dev/null` и `--no-optional-locks`; клон принадлежит другому пользователю); все файлы
 // проверяются ДО первой записи; ошибка любого файла — код выхода 1, ни одного изменённого файла, ни коммита;
 // `--expect <хеш>`: HEAD клона не равен закреплённому хешу — стоп без записи («canon ушёл вперёд»);
 // `--dry-run`: полный план и вывод без записи и коммита; повтор на том же хеше — «изменений 0»;
@@ -61,9 +61,11 @@ function gitText(args, cwd) {
   return git(args, cwd).toString("utf8").trim();
 }
 
-// Клон canon чужой (владелец — пользователь Пульта): `safe.directory` обязателен, индекс не трогаем.
+// Клон canon чужой (владелец — пользователь Пульта): `safe.directory` обязателен, индекс не трогаем. Защита в глубину: чужой
+// `.git/config` может исполнять команды из `core.fsmonitor` и хуков при `git status` (`safe.directory` от этого не спасает) —
+// оба отключены на каждом вызове.
 function gitCanon(args, canonDir) {
-  return git(["-c", `safe.directory=${canonDir}`, "--no-optional-locks", ...args], canonDir);
+  return git(["-c", `safe.directory=${canonDir}`, "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "--no-optional-locks", ...args], canonDir);
 }
 
 function gitCanonText(args, canonDir) {

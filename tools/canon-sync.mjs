@@ -3,18 +3,20 @@
 // Мастер скрипта — SeregaCh/canon, tools/canon-sync.mjs (переносит Ревизор, тело байт в байт);
 // образец в репозитории Пульта — docs/canon-tools/canon-sync.mjs.
 //
-// Использование (из корня репозитория проекта, клон canon уже стоит на нужном хеше):
-//   node ~/canon/tools/canon-sync.mjs --canon ~/canon --repo . [--files METHOD.md,GRANDROADMAP.md]
+// Использование (из корня репозитория проекта; общий клон canon держит Пульт, проект читает его без ключей):
+//   node /srv/canon/tools/canon-sync.mjs --canon /srv/canon --repo . --expect <хеш> [--files METHOD.md,GRANDROADMAP.md] [--dry-run]
 //
-// Гарантии: только Node без зависимостей; все файлы проверяются ДО первой записи; ошибка любого
-// файла — код выхода 1, ни одного изменённого файла, ни коммита; повтор на том же хеше — «изменений 0»;
-// один коммит только синканных файлов; `git push` скрипт не делает; клон canon не меняет.
+// Гарантии: только Node без зависимостей; клон canon — ТОЛЬКО ЧТЕНИЕ (каждый git в нём идёт с
+// `-c safe.directory=<клон>` и `--no-optional-locks`; клон принадлежит другому пользователю); все файлы
+// проверяются ДО первой записи; ошибка любого файла — код выхода 1, ни одного изменённого файла, ни коммита;
+// `--expect <хеш>`: HEAD клона не равен закреплённому хешу — стоп без записи («canon ушёл вперёд»);
+// `--dry-run`: полный план и вывод без записи и коммита; повтор на том же хеше — «изменений 0»;
+// один коммит только синканных файлов; `git push` скрипт не делает.
 
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import console from "node:console";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import process from "node:process";
 
@@ -57,21 +59,34 @@ function gitText(args, cwd) {
   return git(args, cwd).toString("utf8").trim();
 }
 
+// Клон canon чужой (владелец — пользователь Пульта): `safe.directory` обязателен, индекс не трогаем.
+function gitCanon(args, canonDir) {
+  return git(["-c", `safe.directory=${canonDir}`, "--no-optional-locks", ...args], canonDir);
+}
+
+function gitCanonText(args, canonDir) {
+  return gitCanon(args, canonDir).toString("utf8").trim();
+}
+
 function parseArgs(argv) {
-  const out = { canon: join(homedir(), "canon"), repo: ".", files: null };
+  const out = { canon: "/srv/canon", repo: ".", files: null, expect: null, dryRun: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = argv[i + 1];
-    if (arg === "--canon" || arg === "--repo" || arg === "--files") {
+    if (arg === "--dry-run") {
+      out.dryRun = true;
+    } else if (arg === "--canon" || arg === "--repo" || arg === "--files" || arg === "--expect") {
       if (value === undefined || value.startsWith("--")) fail(`у ${arg} нет значения`);
       i += 1;
       if (arg === "--canon") out.canon = value;
       else if (arg === "--repo") out.repo = value;
+      else if (arg === "--expect") out.expect = value.toLowerCase();
       else out.files = value.split(",").map((s) => s.trim()).filter((s) => s !== "");
     } else {
       fail(`неизвестный аргумент ${arg}`);
     }
   }
+  if (out.expect !== null && !/^[0-9a-f]{7,40}$/u.test(out.expect)) fail(`--expect: не хеш коммита (7–40 hex): ${out.expect}`);
   if (out.files !== null) {
     if (out.files.length === 0) fail("--files пуст");
     for (const f of out.files) if (!CANON_FILES.includes(f)) fail(`${f}: не файл канона (${CANON_FILES.join(", ")})`);
@@ -111,11 +126,14 @@ function todayUtc() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function plan({ canonDir, repoDir, requested }) {
+function plan({ canonDir, repoDir, requested, expect }) {
   if (!existsSync(canonDir)) fail(`клон canon не найден: ${canonDir}`);
-  if (gitText(["status", "--porcelain"], canonDir) !== "") fail("клон canon не чист (есть незакоммиченные изменения)");
-  const hash = gitText(["rev-parse", "HEAD"], canonDir);
+  if (gitCanonText(["status", "--porcelain"], canonDir) !== "") fail("клон canon не чист (есть незакоммиченные изменения)");
+  const hash = gitCanonText(["rev-parse", "HEAD"], canonDir);
   const hash7 = hash.slice(0, 7);
+  if (expect !== null && !hash.startsWith(expect)) {
+    fail(`canon ушёл вперёд: HEAD клона ${hash7}, закреплён ${expect.slice(0, 7)}; повтори по новому сигналу`);
+  }
   gitText(["rev-parse", "--show-toplevel"], repoDir);
 
   const date = todayUtc();
@@ -128,7 +146,7 @@ function plan({ canonDir, repoDir, requested }) {
     }
     let reference;
     try {
-      reference = git(["show", `HEAD:${file}`], canonDir);
+      reference = gitCanon(["show", `${hash}:${file}`], canonDir); // по хешу, не по HEAD: клон могут сдвинуть посреди синка
     } catch {
       if (requested !== null) errors.push(`${file}: нет в canon на ${hash7}`);
       continue;
@@ -203,7 +221,7 @@ function main(argv) {
   const args = parseArgs(argv);
   const canonDir = resolve(args.canon);
   const repoDir = resolve(args.repo);
-  const result = plan({ canonDir, repoDir, requested: args.files });
+  const result = plan({ canonDir, repoDir, requested: args.files, expect: args.expect });
   if (result.errors.length > 0) {
     for (const message of result.errors) console.error(`ОШИБКА ${message}`);
     console.error("синк остановлен: ни один файл не изменён, коммита нет");
@@ -211,6 +229,12 @@ function main(argv) {
   }
   if (result.items.length === 0) {
     console.log("изменений 0 (в проекте нет файлов канона)");
+    return 0;
+  }
+  if (args.dryRun) {
+    for (const item of result.items) console.log(`${item.file}: ${item.upToDate ? "без изменений" : `изменится (${item.version})`}`);
+    const pending = result.items.filter((i) => !i.upToDate).length;
+    console.log(`dry-run: canon ${result.hash7}, изменится ${pending}, ничего не записано, коммита нет`);
     return 0;
   }
   const changed = result.items.some((i) => !i.upToDate) ? apply(repoDir, result) : [];
@@ -229,5 +253,5 @@ try {
 } catch (error) {
   console.error(`ОШИБКА ${error instanceof SyncError ? error.message : error && error.stack ? error.stack : String(error)}`);
   console.error("синк остановлен: ни один файл не изменён, коммита нет");
-  process.exitCode = error instanceof SyncError && /аргумент|значения|--files|не файл канона/u.test(error.message) ? 2 : 1;
+  process.exitCode = error instanceof SyncError && /аргумент|значения|--files|--expect|не файл канона/u.test(error.message) ? 2 : 1;
 }

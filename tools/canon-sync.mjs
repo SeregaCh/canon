@@ -20,7 +20,9 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { join, resolve } from "node:path";
 import process from "node:process";
 
-const CANON_FILES = ["METHOD.md", "CONVENTIONS.md", "БИБЛИОТЕКА.md", "GRANDROADMAP.md", "GRANDROADMAPMOBILE.md"];
+const CANON_FILES = ["METHOD.md", "CONVENTIONS.md", "БИБЛИОТЕКА.md", "GRANDROADMAP.md", "GRANDROADMAPMOBILE.md", "ПУЛЬТ.md"];
+// Обязательные файлы канона (решение Ревизора 2026-11-30): нет в проекте, но есть в canon — создаются с синк-шапкой. Остальные отсутствующие не создаются.
+const REQUIRED_CANON_FILES = ["ПУЛЬТ.md"];
 const HEADER_PREFIX = "> **СИНХРО-КОПИЯ.**";
 
 // Закрытый перечень восьми запрещённых невидимых символов (как src/canonInvisibleChars.ts в Пульте); только escape-последовательности.
@@ -141,8 +143,9 @@ function plan({ canonDir, repoDir, requested, expect }) {
   const items = [];
   for (const file of requested ?? CANON_FILES) {
     const copyPath = join(repoDir, file);
-    if (!existsSync(copyPath)) {
-      continue; // файла нет в проекте — не создаём и не считаем ошибкой
+    const missing = !existsSync(copyPath);
+    if (missing && !REQUIRED_CANON_FILES.includes(file)) {
+      continue; // необязательного файла нет в проекте — не создаём и не считаем ошибкой
     }
     let reference;
     try {
@@ -166,14 +169,15 @@ function plan({ canonDir, repoDir, requested, expect }) {
       errors.push(`${file}: в проекте есть незакоммиченные изменения этого файла`);
       continue;
     }
-    const current = readFileSync(copyPath);
-    const split = splitSyncHeader(current);
-    const upToDate = split.header !== null && split.body.equals(reference) && split.header.includes(`canon ${hash7} (`);
+    const current = missing ? null : readFileSync(copyPath);
+    const split = current === null ? null : splitSyncHeader(current);
+    const upToDate = split !== null && split.header !== null && split.body.equals(reference) && split.header.includes(`canon ${hash7} (`);
     items.push({
       file,
       copyPath,
       version,
       upToDate,
+      created: missing,
       original: current,
       next: Buffer.concat([Buffer.from(`${buildHeader(date, hash7, version)}\n\n`, "utf8"), reference]),
     });
@@ -197,7 +201,8 @@ function apply(repoDir, { hash7, items }) {
   } catch (error) {
     for (const item of written) {
       try {
-        writeFileSync(item.copyPath, item.original);
+        if (item.original === null) unlinkSync(item.copyPath);
+        else writeFileSync(item.copyPath, item.original);
       } catch {
         // восстановление best-effort: исходное сообщение об ошибке важнее
       }
@@ -232,13 +237,13 @@ function main(argv) {
     return 0;
   }
   if (args.dryRun) {
-    for (const item of result.items) console.log(`${item.file}: ${item.upToDate ? "без изменений" : `изменится (${item.version})`}`);
+    for (const item of result.items) console.log(`${item.file}: ${item.upToDate ? "без изменений" : `${item.created ? "будет создан" : "изменится"} (${item.version})`}`);
     const pending = result.items.filter((i) => !i.upToDate).length;
     console.log(`dry-run: canon ${result.hash7}, изменится ${pending}, ничего не записано, коммита нет`);
     return 0;
   }
   const changed = result.items.some((i) => !i.upToDate) ? apply(repoDir, result) : [];
-  for (const item of result.items) console.log(`${item.file}: ${item.upToDate ? "без изменений" : `изменён (${item.version})`}`);
+  for (const item of result.items) console.log(`${item.file}: ${item.upToDate ? "без изменений" : `${item.created ? "создан" : "изменён"} (${item.version})`}`);
   if (changed.length === 0) {
     console.log("изменений 0");
   } else {
